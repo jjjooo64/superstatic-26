@@ -38,18 +38,31 @@ STACK_NAME=$(jq -r '.stack_name' "$CONFIG")
 BUCKET_NAME=$(jq -r '.bucket_name' "$CONFIG")
 REGION=$(jq -r '.region // "us-east-1"' "$CONFIG")
 DOMAIN_NAMES=$(jq -r '.domains | join(",")' "$CONFIG")
-mapfile -t REQUIRED < <(jq -r '.domains[]' "$CONFIG" | sort)
+STORAGE_DOMAIN=$(jq -r '.storage_domain // empty' "$CONFIG")
+ADMIN_TOKEN=$(jq -r '.admin_token // empty' "$CONFIG")
 mapfile -t LOADER_URLS < <(jq -r '.loader_urls[]?' "$CONFIG")
 mapfile -t STYLE_URLS < <(jq -r '.style_urls[]?' "$CONFIG")
 
 [ -z "$STACK_NAME" ] || [ "$STACK_NAME" = "null" ] && fail "stack_name missing"
 [ -z "$BUCKET_NAME" ] || [ "$BUCKET_NAME" = "null" ] && fail "bucket_name missing"
 [ ${#LOADER_URLS[@]} -eq 0 ] && fail "loader_urls array missing or empty"
+[ -z "$STORAGE_DOMAIN" ] || [ "$STORAGE_DOMAIN" = "null" ] && fail "storage_domain missing"
+[ -z "$ADMIN_TOKEN" ] || [ "$ADMIN_TOKEN" = "null" ] && fail "admin_token missing"
+case "$ADMIN_TOKEN" in
+  *[[:space:],\"\']*) fail "admin_token cannot contain spaces, commas, or quotes" ;;
+esac
+if jq -e --arg s "$STORAGE_DOMAIN" '(.domains // []) | index($s) != null' "$CONFIG" >/dev/null; then
+  fail "storage_domain must not also be listed in domains"
+fi
+
+# Certificate must cover the SPA domains and the storage hostname.
+mapfile -t REQUIRED < <(jq -r --arg s "$STORAGE_DOMAIN" '[.domains[], $s] | unique | .[]' "$CONFIG")
 [ ${#REQUIRED[@]} -eq 0 ] && fail "domains array empty"
 
 REQUIRED_SORTED=$(printf '%s\n' "${REQUIRED[@]}" | sort | tr '\n' ',' | sed 's/,$//')
 
 echo "=== 1. Certificate (exact match) ==="
+echo "Names on the certificate: $REQUIRED_SORTED"
 
 FOUND_ARN=""
 while read -r arn; do
@@ -169,11 +182,14 @@ aws cloudformation deploy \
   --template-file template.yaml \
   --stack-name "$STACK_NAME" \
   --region "$REGION" \
+  --capabilities CAPABILITY_IAM \
   --parameter-overrides \
     StackName="$STACK_NAME" \
     BucketName="$BUCKET_NAME" \
     CertificateArn="$CERT_ARN" \
     DomainNames="$DOMAIN_NAMES" \
+    StorageDomain="$STORAGE_DOMAIN" \
+    AdminToken="$ADMIN_TOKEN" \
   || fail "CloudFormation deploy failed"
 
 echo
@@ -184,6 +200,7 @@ echo "=== 3. index.html ==="
   echo '<head>'
   echo '  <meta charset="utf-8">'
   echo '  <meta name="viewport" content="width=device-width, initial-scale=1">'
+  echo "  <meta name=\"storage-domain\" content=\"https://${STORAGE_DOMAIN}\">"
   echo '  <title>Site</title>'
   for url in "${STYLE_URLS[@]}"; do
     echo "  <link rel=\"stylesheet\" href=\"${url}\">"
@@ -214,6 +231,18 @@ CF_DOMAIN=$(aws cloudformation describe-stacks \
   --region "$REGION" \
   --query "Stacks[0].Outputs[?OutputKey=='CloudFrontDomainName'].OutputValue" \
   --output text)
-echo "CloudFront: $CF_DOMAIN"
-echo "Site should be live (allow a minute for DNS/CloudFront)."
-
+STORAGE_CF=$(aws cloudformation describe-stacks \
+  --stack-name "$STACK_NAME" \
+  --region "$REGION" \
+  --query "Stacks[0].Outputs[?OutputKey=='StorageCloudFrontDomainName'].OutputValue" \
+  --output text)
+DEFAULT_TABLE=$(aws cloudformation describe-stacks \
+  --stack-name "$STACK_NAME" \
+  --region "$REGION" \
+  --query "Stacks[0].Outputs[?OutputKey=='DefaultTable'].OutputValue" \
+  --output text)
+echo "CloudFront (site):    $CF_DOMAIN"
+echo "CloudFront (storage): $STORAGE_CF"
+echo "Storage URL:          https://${STORAGE_DOMAIN}"
+echo "Default table:        $DEFAULT_TABLE"
+echo "Site and storage should be live (allow a minute for DNS/CloudFront)."

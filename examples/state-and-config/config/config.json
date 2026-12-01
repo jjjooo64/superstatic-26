@@ -6,6 +6,8 @@
     "example.com",
     "www.example.com"
   ],
+  "storage_domain": "storage.example.com",
+  "admin_token": "change-me-to-a-long-random-string",
   "loader_urls": [
     "https://your-user.github.io/your-content-repo/config.js",
     "https://your-user.github.io/your-content-repo/loader.js"
@@ -14,4 +16,3 @@
     "https://your-user.github.io/your-content-repo/styles.css"
   ]
 }
-

@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Static site on S3 + CloudFront. Multiple custom domains (aliases). 403/404 rewritten to /index.html with HTTP 200 (no redirect).
+Description: Static site on S3 + CloudFront, plus a storage domain (CloudFront -> HTTP API -> Lambda -> DynamoDB PartiQL).
 
 Parameters:
   StackName:
@@ -10,10 +10,17 @@ Parameters:
     Description: Globally unique S3 bucket name
   CertificateArn:
     Type: String
-    Description: ACM certificate ARN in us-east-1 that covers all domains
+    Description: ACM certificate ARN in us-east-1 covering the SPA domains and the storage domain
   DomainNames:
     Type: String
-    Description: Comma-separated list of domains/aliases (e.g. example.com,www.example.com,other.com)
+    Description: Comma-separated SPA domains/aliases (not the storage domain)
+  StorageDomain:
+    Type: String
+    Description: Hostname for storage (e.g. storage.example.com). Must be covered by CertificateArn.
+  AdminToken:
+    Type: String
+    NoEcho: true
+    Description: Bearer token required for /query and /admin
 
 Resources:
   MyBucket:
@@ -88,13 +95,320 @@ Resources:
           SslSupportMethod: sni-only
           MinimumProtocolVersion: TLSv1.2_2021
 
+  DataTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${StackName}-data
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: StorageDynamoDB
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PartiQLSelect
+                  - dynamodb:PartiQLInsert
+                  - dynamodb:PartiQLUpdate
+                  - dynamodb:PartiQLDelete
+                  - dynamodb:ExecuteStatement
+                  - dynamodb:ExecuteTransaction
+                  - dynamodb:BatchExecuteStatement
+                  - dynamodb:CreateTable
+                  - dynamodb:DeleteTable
+                  - dynamodb:DescribeTable
+                  - dynamodb:ListTables
+                  - dynamodb:UpdateTable
+                Resource: '*'
+
+  StorageFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${StackName}-storage
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 29
+      MemorySize: 256
+      Environment:
+        Variables:
+          ADMIN_TOKEN: !Ref AdminToken
+          DEFAULT_TABLE: !Ref DataTable
+      Code:
+        ZipFile: |
+          import base64
+          import hmac
+          import json
+          import os
+
+          import boto3
+
+          ddb = boto3.client("dynamodb")
+          ADMIN = os.environ.get("ADMIN_TOKEN", "")
+          DEFAULT_TABLE = os.environ.get("DEFAULT_TABLE", "")
+
+
+          def resp(code, obj):
+              return {
+                  "statusCode": code,
+                  "headers": {"content-type": "application/json"},
+                  "body": json.dumps(obj, default=str),
+              }
+
+
+          def token_of(event):
+              headers = event.get("headers") or {}
+              auth = headers.get("authorization") or ""
+              if auth[:7].lower() == "bearer ":
+                  return auth[7:].strip()
+              return (headers.get("x-token") or "").strip()
+
+
+          def is_admin(event):
+              tok = token_of(event)
+              if not tok or not ADMIN or len(tok) != len(ADMIN):
+                  return False
+              return hmac.compare_digest(tok, ADMIN)
+
+
+          def body_of(event):
+              raw = event.get("body") or ""
+              if event.get("isBase64Encoded") and raw:
+                  raw = base64.b64decode(raw).decode("utf-8")
+              if not raw:
+                  return {}
+              return json.loads(raw)
+
+
+          def clean(result):
+              result.pop("ResponseMetadata", None)
+              return result
+
+
+          def admin(body):
+              action = body.get("action")
+              if action == "listTables":
+                  names = []
+                  kwargs = {}
+                  while True:
+                      out = ddb.list_tables(**kwargs)
+                      names.extend(out.get("TableNames", []))
+                      last = out.get("LastEvaluatedTableName")
+                      if not last:
+                          break
+                      kwargs["ExclusiveStartTableName"] = last
+                  return resp(200, {"tables": names, "defaultTable": DEFAULT_TABLE})
+              if action == "describeTable":
+                  return resp(200, clean(ddb.describe_table(TableName=body["tableName"])))
+              if action == "deleteTable":
+                  ddb.delete_table(TableName=body["tableName"])
+                  return resp(200, {"ok": True})
+              if action == "createTable":
+                  name = body["tableName"]
+                  if "keySchema" in body:
+                      ddb.create_table(
+                          TableName=name,
+                          BillingMode="PAY_PER_REQUEST",
+                          AttributeDefinitions=body["attributeDefinitions"],
+                          KeySchema=body["keySchema"],
+                      )
+                  else:
+                      pk = body.get("pk", "pk")
+                      sk = body.get("sk")
+                      attrs = [{"AttributeName": pk, "AttributeType": "S"}]
+                      keys = [{"AttributeName": pk, "KeyType": "HASH"}]
+                      if sk:
+                          attrs.append({"AttributeName": sk, "AttributeType": "S"})
+                          keys.append({"AttributeName": sk, "KeyType": "RANGE"})
+                      ddb.create_table(
+                          TableName=name,
+                          BillingMode="PAY_PER_REQUEST",
+                          AttributeDefinitions=attrs,
+                          KeySchema=keys,
+                      )
+                  return resp(200, {"ok": True, "tableName": name})
+              return resp(400, {"error": "unknown action"})
+
+
+          def handler(event, context):
+              http = (event.get("requestContext") or {}).get("http") or {}
+              method = http.get("method", "GET")
+              path = http.get("path", "/")
+              if method == "OPTIONS":
+                  return {"statusCode": 204, "headers": {"content-type": "text/plain"}, "body": ""}
+              if method == "GET" and path == "/":
+                  return resp(200, {"ok": True, "service": "storage", "defaultTable": DEFAULT_TABLE})
+              if not is_admin(event):
+                  return resp(401, {"error": "unauthorized"})
+              try:
+                  if path == "/admin" or path.startswith("/admin/"):
+                      return admin(body_of(event))
+                  if path == "/query":
+                      body = body_of(event)
+                      statement = body.get("statement")
+                      if not isinstance(statement, str) or not statement:
+                          return resp(400, {"error": "statement required"})
+                      kwargs = {"Statement": statement}
+                      if body.get("parameters"):
+                          kwargs["Parameters"] = body["parameters"]
+                      return resp(200, clean(ddb.execute_statement(**kwargs)))
+                  return resp(404, {"error": "not found"})
+              except Exception as exc:
+                  return resp(400, {"error": str(exc)})
+
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub ${StackName}-storage
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins:
+          - '*'
+        AllowMethods:
+          - GET
+          - POST
+          - PUT
+          - PATCH
+          - DELETE
+          - OPTIONS
+        AllowHeaders:
+          - authorization
+          - content-type
+          - x-token
+        MaxAge: 86400
+
+  HttpApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${StorageFunction.Arn}/invocations
+      PayloadFormatVersion: '2.0'
+      TimeoutInMillis: 29000
+
+  HttpApiRouteGetProxy:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'GET /{proxy+}'
+      Target: !Sub integrations/${HttpApiIntegration}
+
+  HttpApiRoutePostProxy:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'POST /{proxy+}'
+      Target: !Sub integrations/${HttpApiIntegration}
+
+  HttpApiRouteGetRoot:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'GET /'
+      Target: !Sub integrations/${HttpApiIntegration}
+
+  HttpApiRoutePostRoot:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'POST /'
+      Target: !Sub integrations/${HttpApiIntegration}
+
+  HttpApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+
+  LambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref StorageFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*
+
+  StorageDistribution:
+    Type: AWS::CloudFront::Distribution
+    DependsOn: HttpApiStage
+    Properties:
+      DistributionConfig:
+        Origins:
+          - Id: StorageApi
+            DomainName: !Sub ${HttpApi}.execute-api.${AWS::Region}.amazonaws.com
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols:
+                - TLSv1.2
+              OriginReadTimeout: 60
+              HTTPSPort: 443
+        DefaultCacheBehavior:
+          TargetOriginId: StorageApi
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - POST
+            - PATCH
+            - DELETE
+          CachedMethods:
+            - GET
+            - HEAD
+          Compress: true
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+        Aliases:
+          - !Ref StorageDomain
+        Enabled: true
+        HttpVersion: http2and3
+        ViewerCertificate:
+          AcmCertificateArn: !Ref CertificateArn
+          SslSupportMethod: sni-only
+          MinimumProtocolVersion: TLSv1.2_2021
+
 Outputs:
   CloudFrontDomainName:
-    Description: CloudFront domain name (use this as the DNS target)
+    Description: CloudFront domain name for the SPA
     Value: !GetAtt CloudFrontDistribution.DomainName
   CloudFrontDistributionId:
-    Description: CloudFront Distribution ID
+    Description: SPA CloudFront distribution ID
     Value: !Ref CloudFrontDistribution
   BucketName:
     Description: S3 bucket name
     Value: !Ref MyBucket
+  StorageCloudFrontDomainName:
+    Description: CloudFront domain name for the storage hostname (Porkbun CNAME target)
+    Value: !GetAtt StorageDistribution.DomainName
+  StorageDomain:
+    Description: Storage hostname
+    Value: !Ref StorageDomain
+  DefaultTable:
+    Description: DynamoDB table created with the stack (pk + sk, both strings)
+    Value: !Ref DataTable
+
